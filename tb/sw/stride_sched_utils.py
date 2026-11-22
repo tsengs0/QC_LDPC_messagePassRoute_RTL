@@ -6,6 +6,8 @@ from typing import List
 import gc
 from collections import defaultdict
 from dataclasses import dataclass, field
+import pandas as pd
+from tabulate import tabulate
 
 @dataclass
 class MsgPassBufferBlock:
@@ -93,91 +95,11 @@ class msgPass_buffer_ctrl:
             dtype=layerSh_rom_page_dtype_1
         )
 
-    def abs_row_chunk_idx_gen(self, t: int) -> int:
-        """Calculates the absolute row-chunk index I^{arc}_{t, i, j}."""
-        if t >= self.Z:
-            raise ValueError(f"The t: {t} >= Z: {self.Z}")
-
-        if self.msgPass_sched == "stride_sched":
-            I_arc = t % self.N_rc
-            return I_arc
-        else:
-            raise ValueError("Unsupported message-passing scheduling scheme: " + self.msgPass_sched)
-
-    def strd_idx_gen(self, abs_rc_idx: int) -> int:
-        """Calculates the stride-unit index I^{strd}_{t, i, j}."""
-        return math.floor(abs_rc_idx / self.W_s)
-
-    def rel_row_chunk_idx_gen(self, abs_rc_idx: int) -> int:
-        """Calculates the relative row-chunk index I^{rrc}_{t, i, j}."""
-        return abs_rc_idx % self.W_s
-
-    def word_addr_gen(self, t: int) -> int:
-        """Calculates the intra-chunk offset / word address."""
-        if t >= self.Z:
-            raise ValueError(f"The t: {t} >= Z: {self.Z}")
-
-        if self.msgPass_sched == "stride_sched":
-            return math.floor(t / self.N_rc)
-        else:
-            raise ValueError("Unsupported message-passing scheduling scheme: " + self.msgPass_sched)
-
-    # Write-back of the permuted messages
-    def msgPass_buffer_permMsg_write(
-        self,
-        compMsg_vec: List[int],
-        rel_bm_col: int,           # Relative base-matrix column index in range [0, P_c - 1]
-        region_addr_base: int      # Base address of target region inside depth_per_strd (e.g., 0 for compV2C, 2 for permV2C)
-    ):
-        for msg_idx, msg_val in enumerate(compMsg_vec):
-            abs_rc_idx = self.abs_row_chunk_idx_gen(t=msg_idx)
-            stride_unit_idx = self.strd_idx_gen(abs_rc_idx=abs_rc_idx)
-            rrc_idx = self.rel_row_chunk_idx_gen(abs_rc_idx=abs_rc_idx)
-            w_addr = self.word_addr_gen(t=msg_idx)
-
-            # Target the specific MsgPassBufferBlock reference:
-            # 1. Select parallel column: wrapper[rel_bm_col][blk_idx]
-            # 2. Access internal .data attribute: data[rrc_idx][stride_unit][region][word_addr]
-            buffer_block = self.msgPass_buffer_wrapper[rel_bm_col][rrc_idx]
-            
-            # Write directly to the structured numpy element
-            #print(f"abs_rc_idx: {abs_rc_idx}, rrc_idx: {rrc_idx}, stride_unit_idx:{stride_unit_idx}, region_addr_base: {region_addr_base}, w_addr: {w_addr}")
-            buffer_block.data[stride_unit_idx][region_addr_base][w_addr]['stride_unit'] = stride_unit_idx
-            buffer_block.data[stride_unit_idx][region_addr_base][w_addr]['rel_row_chunk'] = rrc_idx
-            buffer_block.data[stride_unit_idx][region_addr_base][w_addr]['value'] = msg_val
-
-    #---------------------------------------------------------------------------------------------------
-    # For verification only
-    #---------------------------------------------------------------------------------------------------
-    def msgPass_buffer_dump(
-            self, 
-            rel_bm_col: int  # Relative base-matrix column index in range [0, P_c - 1]
-        ):
-            buffer_wrapper = self.msgPass_buffer_wrapper[rel_bm_col]
-            print(f"\nRelative Base-Matrix Column: {rel_bm_col}")
-            print("-" * 75)
-            # Evaluates self.P_r in the header string
-            header_word = f"word[{self.P_r - 1}:0]"
-            print(f"{'Abs RC':<8} {'Rel RC':<8} {'Stride Unit':<12} {'Region':<8} {header_word}")
-            print("-" * 75)
-
-            for rel_rrc in range(self.W_s):
-                block = buffer_wrapper[rel_rrc]
-                for stride_unit in range(self.N_strd):
-                    abs_rrc = stride_unit * self.W_s + rel_rrc
-
-                    for region_idx, region_data in enumerate(block.data[stride_unit]):
-                        # Cast NumPy scalar to int and slice [::-1] to align MSB (P_r-1) on the left
-                        word_vec = [int(item['value']) for item in region_data][::-1]
-                        print(
-                            f"{abs_rrc:<8} {rel_rrc:<8} {stride_unit:<12} "
-                            f"{region_idx:<8} {word_vec}"
-                        )
-
 class msgPass_env:
 
     def __init__(
         self,
+        S_i_j: List[List[int]], # 2D list of shift values for each base-matrix entry
         msgPass_sched: str,
         baseMatrix_row_num: int,
         baseMatrix_col_num: int,
@@ -196,10 +118,57 @@ class msgPass_env:
         self.P_c = P_c
         self.P_r = P_r
         self.depth_per_strd = depth_per_strd
+        self.S_i_j = S_i_j
+
+        # Check the configuration
+        self.layer_num = len(S_i_j)  # Number of layers (rows in the base matrix)
+        if self.layer_num != self.baseMatrix_row_num:
+            raise ValueError(f"The number of layers ({self.layer_num}) must be equal to the number of base-matrix rows ({self.baseMatrix_row_num})")
+
+        self.baseMatrix_col_num = len(S_i_j[0]) if self.layer_num > 0 else 0  # Number of columns in the base matrix
 
         self.N_fg = P_r
         self.N_rc = math.ceil(Z / self.N_fg)
         self.N_strd = math.ceil(Z / (P_r * W_s))
+
+        # Control signals for message-passing operations
+        self.l1bs_shamt_list = np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
+        self.l1bs_shamt_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
+        bs_segment_alloc_type = np.dtype([
+            ('stride_unit', np.uint32),
+            ('abs_row_chunk', np.uint32),
+            ('rel_row_chunk', np.uint32),
+            ('word_addr', np.uint32)
+        ])
+
+        msgPass_ctrl_trans = np.dtype([
+            ('segment_alloc', bs_segment_alloc_type),
+            ('l1bs_shamt', np.uint32),
+            ('l2bs_shamt', np.uint32)
+        ])
+
+        self.baseMatrix_segment_alloc = np.empty(
+            self.Z,
+            dtype=bs_segment_alloc_type
+        )
+
+        # Paremeter check
+        if self.N_strd*self.W_s != self.N_rc:
+            raise ValueError(f"Number of stride units times number of relative row chunks must be equal to the number of absolute row chunks.\nActual settings: {self.N_strd}*{self.W_s}={self.N_strd*self.W_s}")
+        else:
+            self.baseMatrix_segment_alloc_packed = np.empty(shape=(self.N_strd, self.W_s, self.P_r), dtype=np.uint32)
+
+#        self.msgPass_ctrl_rom = [
+#            [
+#                (
+#                    self.baseMatrix_segment_alloc[t],
+#                    self.l1bs_shamt_list[t],
+#                    self.l2bs_shamt_list[t]
+#                )
+#                for t in range(self.W_s)
+#            ]
+#            for _ in range(self.P_c)
+#        ]
 
         # Instantiate 2D array of MsgPassBufferBlock with Shape = (P_c, W_s)
         self.msgPass_buffer_wrapper = [
@@ -226,3 +195,232 @@ class msgPass_env:
             P_r=self.P_r,
             msgPass_buffer_wrapper=self.msgPass_buffer_wrapper
         )
+
+    def abs_row_chunk_idx_gen(self, t: int) -> int:
+        """Calculates the absolute row-chunk index I^{arc}_{t, i, j}."""
+        if t >= self.Z:
+            raise ValueError(f"The t: {t} >= Z: {self.Z}")
+
+        if self.msgPass_sched == "stride_sched":
+            I_arc = t % self.N_rc
+            return I_arc
+        else:
+            raise ValueError("Unsupported message-passing scheduling scheme: " + self.msgPass_sched)
+
+    def strd_idx_gen(self, abs_rc_idx: int) -> int:
+        """Calculates the stride-unit index I^{strd}_{t, i, j}."""
+        return math.floor(abs_rc_idx / self.W_s)
+
+    def rel_row_chunk_idx_gen(self, abs_rc_idx: int) -> int:
+        """Calculates the relative row-chunk index I^{rrc}_{t, i, j}."""
+        return abs_rc_idx % self.W_s
+
+    def word_addr_gen(self, t: int) -> int:
+        """Calculates the intra-chunk offset / word address."""
+        if t >= self.Z:
+            raise ValueError(f"The t: {t} >= Z: {self.Z}")
+
+        if self.msgPass_sched == "stride_sched":
+            word_addr = math.floor(t / self.N_rc) % self.P_r
+            if word_addr < 0 or word_addr >= self.P_r:
+                raise ValueError(f"A valid word address must be within [0, {self.P_r - 1}]")
+            else:
+                return word_addr
+        else:
+            raise ValueError("Unsupported message-passing scheduling scheme: " + self.msgPass_sched)
+
+    # To determine the mapping of every codebit to stride unit, row chunk, and order address
+    def msg_segment_config(self):
+        # Linearly label the codebit indices from 0 to Z-1
+        # Note: The codebit labelled by 0, corresponds to the only nonzero element in the first row of the underlying submatrix
+        codebit_idx_list = [t for t in range(self.Z)]
+
+        for msg_idx, msg_val in enumerate(codebit_idx_list):
+            abs_rc_idx = self.abs_row_chunk_idx_gen(t=msg_idx)
+            stride_unit_idx = self.strd_idx_gen(abs_rc_idx=abs_rc_idx)
+            rrc_idx = self.rel_row_chunk_idx_gen(abs_rc_idx=abs_rc_idx)
+            w_addr = self.word_addr_gen(t=msg_idx)
+
+            self.baseMatrix_segment_alloc[msg_idx] = (stride_unit_idx, abs_rc_idx, rrc_idx, w_addr)
+
+    def find_next_layer_id(self, cur_layer_id, bm_col_idx):
+        """
+        Find the first non-"-1" entry in column bm_col_idx after layer_id,
+        searching circularly through S_i_j.
+    
+        Raises:
+            ValueError: If no non-zero entry is found before returning to layer_id.
+        """
+   
+        next_idx = next(
+            (
+                (cur_layer_id + i) % self.layer_num
+                for i in range(1, self.layer_num)
+                if self.S_i_j[(cur_layer_id + i) % self.layer_num][bm_col_idx] != -1
+            ),
+            None,
+        )
+    
+        if next_idx is None:
+            raise ValueError(
+                f"Invalid S_i_j configuration: no non-zero entry found in "
+                f"column {bm_col_idx} after layer {cur_layer_id} before wrapping "
+                f"back to itself."
+            )
+    
+        return next_idx
+
+    def l1bs_shamt_dump(
+            self,
+            layer_id:int,
+            bm_col_idx: int,
+            fold_en: bool = False # True: Fold all shamts of one row chunk into one line; False: Print shamt codebit by codebit
+        ):
+
+        if fold_en==True:
+            rows = []
+            for su_idx, stride_unit in enumerate(self.baseMatrix_segment_alloc_packed):
+                for rrc_idx, word in enumerate(stride_unit):
+                    l1bs_shamt = self.l1bs_shamt_list_packed[layer_id][bm_col_idx][su_idx][rrc_idx]
+                    rows.append({
+                        "Base-Matrix Column": bm_col_idx,
+                        "Layer": layer_id,
+                        "Stride Unit": su_idx,
+                        "Relative Row Chunk": rrc_idx,
+                        f"word[{self.P_r-1}:0]": list(reversed(word)),
+                        f"L1BS shamt": l1bs_shamt
+                    })
+
+            df = pd.DataFrame(rows)
+            print(
+                tabulate(
+                    df,
+                    headers="keys",
+                    tablefmt="heavy_grid",
+                    showindex=True
+                )
+            )
+        else:
+            for codebit_idx in range(self.Z):
+                arc_idx = self.arc_idx_list[layer_id][bm_col_idx][codebit_idx]
+                rrc_idx = self.rrc_idx_list[layer_id][bm_col_idx][codebit_idx]
+                l1bs_shamt = self.l1bs_shamt_list[layer_id][bm_col_idx][codebit_idx]
+                print(f"codebit[{codebit_idx}]\t] @ base-matrix column {bm_col_idx}, layer {layer_id} -> Abs RC: {arc_idx},\tRel RC: {rrc_idx},\tL1BS shamt: {l1bs_shamt}")
+    
+    def pack_l1bs_shamt(self):
+        """
+        To pack the L1BS shamt parameters from a message-index-wise list to
+        a layer-rrc-wise list
+    
+        Raises:
+            None
+        """
+        for layer in range(self.layer_num):
+            for bm_col in range(self.baseMatrix_col_num):
+                for codebit_idx in range(int(self.Z / 2)):
+                    strideUnit_idx = self.strideUnit_idx_list[layer][bm_col][codebit_idx]
+                    rrc_idx = self.rrc_idx_list[layer][bm_col][codebit_idx]
+                    l1bs_shamt = self.l1bs_shamt_list[layer][bm_col][codebit_idx]
+                    self.l1bs_shamt_list_packed[layer][bm_col][strideUnit_idx][rrc_idx] = l1bs_shamt
+                                
+
+    def l1bs_shamt_gen(self):
+        self.arc_idx_list = np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
+        self.strideUnit_idx_list =  np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
+        self.rrc_idx_list = np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
+        self.word_addr_list = np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
+        for bm_col_idx in range(self.baseMatrix_col_num):
+            #print(f"base-matrix column: {bm_col_idx}")
+
+            for layer_id in range(self.layer_num):
+                for codebit_idx in range(self.Z):
+                    S_hat = self.Z-self.S_i_j[layer_id][bm_col_idx]
+                    
+                    # Calculate the absolute row-chunk ID of the codebit[ codebit_idx ] @ target base-matrix's row and column
+                    arc_idx =(S_hat+codebit_idx) % self.N_rc
+                    self.arc_idx_list[layer_id][bm_col_idx][codebit_idx] = arc_idx
+
+                    # Calculate the stride unit ID of the codebit[ codebit_idx ] @ target base-matrix's row and column
+                    strideUnit_idx = math.floor(arc_idx / self.W_s)
+                    self.strideUnit_idx_list[layer_id][bm_col_idx][codebit_idx] = strideUnit_idx
+
+                    # Calculate the relative row-chunk ID of the codebit[ codebit_idx ] @ target base-matrix's row and column
+                    rrc_idx = arc_idx % self.W_s
+                    self.rrc_idx_list[layer_id][bm_col_idx][codebit_idx] = rrc_idx
+
+                    # Calculate the word address of the codebit [ codebit_idx ] @ target base-matrix's row and column
+                    word_addr = math.floor(((S_hat+codebit_idx) / self.N_rc) % self.P_r)
+                    self.word_addr_list[layer_id][bm_col_idx][codebit_idx] = word_addr
+
+            for layer_id in range(self.layer_num):
+                cur_arc_idx = None
+                for codebit_idx in range(self.Z):
+                    current_layer_id = layer_id
+                    next_layer_id = self.find_next_layer_id(cur_layer_id=current_layer_id, bm_col_idx=bm_col_idx)
+                    #print(f"cur_layer: {current_layer_id}, next_layer: {next_layer_id}, bm_col_idx: {bm_col_idx}, codebit_idx: {codebit_idx}")
+
+                    current_word_idx = self.word_addr_list[current_layer_id][bm_col_idx][codebit_idx]
+                    next_word_idx = self.word_addr_list[next_layer_id][bm_col_idx][codebit_idx]
+                    word_addr_diff = np.int32(next_word_idx)-np.int32(current_word_idx)
+                    l1bs_shamt =  word_addr_diff if word_addr_diff>=0 else self.P_r+word_addr_diff
+                    self.l1bs_shamt_list[layer_id][bm_col_idx][codebit_idx] = l1bs_shamt                    
+
+        # Sanity check: Ensure that all messages within a absolute row chunk (arc_idx) have the same L1BS shift amount
+        for bm_col_idx in range(self.baseMatrix_col_num):
+            for layer_id in range(self.layer_num):
+                for arc_idx in range(self.N_rc):
+                    l1bs_shamt_set = set()
+                    for codebit_idx in range(self.Z):
+                        if self.arc_idx_list[layer_id][bm_col_idx][codebit_idx] == arc_idx:
+                            l1bs_shamt_set.add(self.l1bs_shamt_list[layer_id][bm_col_idx][codebit_idx])
+
+                    if len(l1bs_shamt_set) > 1:
+                        raise ValueError(
+                            f"Inconsistent L1BS shift amounts found in layer {layer_id}, "
+                            f"base-matrix column {bm_col_idx}, absolute row chunk {arc_idx}: "
+                            f"{l1bs_shamt_set}. All messages within a row chunk must have the same shift amount."
+                        )
+
+    #---------------------------------------------------------------------------------------------------
+    # For verification only
+    #---------------------------------------------------------------------------------------------------
+    def pack_bm_segment_alloc(self):
+            """
+            Fold message indices into words according to
+            (stride_unit, abs_row_chunk, rel_row_chunk).
+        
+            Result (no return):
+                self.baseMatrix_segment_alloc is packed to:
+                self.baseMatrix_segment_alloc_packed[(su, rrc, wa)] = [msg_idx0, msg_idx1, ...]
+            """
+            for msg_idx in range(self.Z):
+                seg = self.baseMatrix_segment_alloc[msg_idx]
+                su  = int(seg['stride_unit'])
+                #arc = int(seg['abs_row_chunk'])
+                rrc = int(seg['rel_row_chunk'])
+                wa = int(seg['word_addr'])
+            
+                self.baseMatrix_segment_alloc_packed[su][rrc][wa]=msg_idx
+
+    def bm_segment_alloc_dump(self):
+        rows = []
+
+        for su_idx, stride_unit in enumerate(self.baseMatrix_segment_alloc_packed):
+            for rrc_idx, word in enumerate(stride_unit):
+                rows.append({
+                    "Stride Unit": su_idx,
+                    "Relative Row Chunk": rrc_idx,
+                    f"word[{self.P_r-1}:0]": list(reversed(word))
+                })
+
+        df = pd.DataFrame(rows)
+        print(
+            tabulate(
+                df,
+                headers="keys",
+                tablefmt="heavy_grid",
+                showindex=True
+            )
+        )
+                    
+                        
