@@ -134,6 +134,10 @@ class msgPass_env:
         # Control signals for message-passing operations
         self.l1bs_shamt_list = np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
         self.l1bs_shamt_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
+        self.l2bs_ctrl_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
+        self.msgPass_raddr_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
+        self.strideUnit_idx_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
+        self.rrc_idx_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
         bs_segment_alloc_type = np.dtype([
             ('stride_unit', np.uint32),
             ('abs_row_chunk', np.uint32),
@@ -317,13 +321,16 @@ class msgPass_env:
         """
         for layer in range(self.layer_num):
             for bm_col in range(self.baseMatrix_col_num):
-                for codebit_idx in range(int(self.Z / 2)):
+                for codebit_idx in range(self.N_rc):
                     strideUnit_idx = self.strideUnit_idx_list[layer][bm_col][codebit_idx]
                     rrc_idx = self.rrc_idx_list[layer][bm_col][codebit_idx]
+                    
                     l1bs_shamt = self.l1bs_shamt_list[layer][bm_col][codebit_idx]
                     self.l1bs_shamt_list_packed[layer][bm_col][strideUnit_idx][rrc_idx] = l1bs_shamt
-                                
 
+                    self.strideUnit_idx_list_packed[layer][bm_col][strideUnit_idx][rrc_idx] = strideUnit_idx
+                    self.rrc_idx_list_packed[layer][bm_col][strideUnit_idx][rrc_idx] = rrc_idx
+                                
     def l1bs_shamt_gen(self):
         self.arc_idx_list = np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
         self.strideUnit_idx_list =  np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
@@ -380,6 +387,126 @@ class msgPass_env:
                             f"base-matrix column {bm_col_idx}, absolute row chunk {arc_idx}: "
                             f"{l1bs_shamt_set}. All messages within a row chunk must have the same shift amount."
                         )
+
+    def l2bs_ctrl_gen(
+        self,
+        layer_id:int,
+        bm_col_idx: int
+    ):
+        # To get the preceding layer index considering that the base matrix may not be a fully non-"-1" matrix
+        base_matrix = self.S_i_j[:][bm_col_idx]
+        found_prev_layer = False
+        prev_layer_id = layer_id
+        while found_prev_layer==False:
+            if layer_id==0:
+                prev_layer_id = self.layer_num-1
+            else:
+                prev_layer_id = layer_id-1
+
+            if base_matrix[prev_layer_id] != -1:
+                break
+            else:
+                pass
+
+        is_matched = False
+        for codebit_idx in range(self.N_rc):
+            cur_strideUnit_idx = self.strideUnit_idx_list[layer_id][bm_col_idx][codebit_idx]
+            cur_rrc_idx =  self.rrc_idx_list[layer_id][bm_col_idx][codebit_idx]
+
+            # Cyclic-permuted (prev_strideUnit_idx, prev_rrc_idx)-th message set at previous layer is stored at
+            # the memory-mapping location of (cur_strideUnit_idx, cur_rrc_idx) for the current layer to read
+            prev_strideUnit_idx = self.strideUnit_idx_list[prev_layer_id][bm_col_idx][codebit_idx]
+            prev_rrc_idx =  self.rrc_idx_list[prev_layer_id][bm_col_idx][codebit_idx]
+
+            self.l2bs_ctrl_list_packed[layer_id][bm_col_idx][cur_strideUnit_idx][cur_rrc_idx] = prev_rrc_idx
+            self.msgPass_raddr_list_packed[layer_id][bm_col_idx][cur_strideUnit_idx][cur_rrc_idx] = prev_strideUnit_idx
+
+    def l2bs_ctrl_dump(
+        self,
+        layer_id: int,
+        bm_col_idx: int
+    ):
+        """
+        Dump L2BS control table.
+
+        Entry format:
+            (msgPass_raddr, l2bs_ctrl)
+
+        where
+            msgPass_raddr : Source stride-unit index
+            l2bs_ctrl     : Source relative row-chunk index
+
+        For a target destination location
+            (strideUnit_idx, rrc_idx)
+
+        the entry
+            (src_strideUnit_idx, src_rrc_idx)
+
+        indicates which message-pass buffer should be
+        selected by the L2BS multiplexer.
+        """
+
+        rows = []
+        for strideUnit_idx in range(self.N_strd):
+            row = {}
+            for rrc_idx in range(self.W_s):
+
+                src_strideUnit_idx = (
+                    self.msgPass_raddr_list_packed
+                    [layer_id]
+                    [bm_col_idx]
+                    [strideUnit_idx]
+                    [rrc_idx]
+                )
+
+                src_rrc_idx = (
+                    self.l2bs_ctrl_list_packed
+                    [layer_id]
+                    [bm_col_idx]
+                    [strideUnit_idx]
+                    [rrc_idx]
+                )
+
+                row[f"Relative Row-Chunk Processing Block[{rrc_idx}]"] = (
+                    f"({src_strideUnit_idx},{src_rrc_idx})"
+                )
+
+            rows.append(
+                pd.Series(
+                    row,
+                    name=f"strd[{strideUnit_idx}]"
+                )
+            )
+
+        df = pd.DataFrame(rows)
+        print("=" * 120)
+        print(
+            f"L2BS Control Table "
+            f"(Layer={layer_id}, BM_Col={bm_col_idx})"
+        )
+        print(
+            "Entry = (msgPass_raddr, l2bs_ctrl)"
+        )
+        print(
+            "      = (Source Stride Unit Index, Source Relative Row-Chunk Index)"
+        )
+        print(
+            "Rows   : Schedule of the Stride Units"
+        )
+        print(
+            "Columns: Relative Row-Chunk Processing Unit"
+        )
+        print("=" * 120)
+
+        print(
+            tabulate(
+                df,
+                headers="keys",
+                showindex=True,
+                tablefmt="grid"
+            )
+        )
+        print("=" * 120)
 
     #---------------------------------------------------------------------------------------------------
     # For verification only

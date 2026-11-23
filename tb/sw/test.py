@@ -70,8 +70,21 @@ msgPassEnv.msg_segment_config()
 msgPassEnv.pack_bm_segment_alloc()
 msgPassEnv.bm_segment_alloc_dump()
 
+# Test L1BS shamt
 msgPassEnv.l1bs_shamt_gen()
 msgPassEnv.pack_l1bs_shamt()
 for bm_col_idx in range(msgPassEnv.baseMatrix_col_num):
     for layer_id in range(msgPassEnv.layer_num):
         msgPassEnv.l1bs_shamt_dump(layer_id=layer_id, bm_col_idx=bm_col_idx, fold_en=True)
+
+
+# Test L2BS ctrl
+for bm_col_idx in range(msgPassEnv.baseMatrix_col_num):
+    for layer_id in range(msgPassEnv.layer_num):
+      msgPassEnv.l2bs_ctrl_gen(layer_id=layer_id, bm_col_idx=bm_col_idx)
+
+for bm_col_idx in range(msgPassEnv.baseMatrix_col_num):
+    for layer_id in range(msgPassEnv.layer_num):
+        msgPassEnv.l2bs_ctrl_dump(layer_id=layer_id, bm_col_idx=bm_col_idx)
+        print("")
+        pass
