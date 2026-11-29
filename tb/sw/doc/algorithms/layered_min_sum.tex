@@ -1,0 +1,38 @@
+
+\begin{algorithm}
+	\caption{Row-Wise Layered Min-Sum Decoding}\label{algo::row_wise_layered_ms_decode}
+	\KwIn{$Y^{ch}= \{ y^{ch}_{n} \mid y^{ch}_{n} \in \mathbb{R}, \forall n \in [0, N) \}$}
+	\KwOut{$\hat{X} = \{ \hat{x}_n \mid \hat{x}_n \in \{0, 1\},\ \forall n \in [0, N) \}$}
+
+    \Initialisation
+    
+    \For{$n = 0, 1, \cdots N-1$} {
+        $\gamma_{n} = y^{ch}_{n}$ \label{algo::layerdMS_app_init}\\
+        $\forall m \in \mathcal{M}(n), \alpha_{m, n} = y^{ch}_{n}$\label{algo::layerMS_v2c_init} \\
+        $\forall n \in \mathcal{N}(m), \beta_{m, n} = 0$\label{algo::layerMS_c2V_init} \\
+    }
+    $i = 0$ \quad\quad\textcolor{red}{// Reset iteration count}
+
+    \IterativeProcess
+    
+    \While{$\text{iteration }i < N^{iter}_{max}$ \text{ or } H \cdot \hat{X}^{T} \neq 0} {\label{algo::layerMS_iterProc_cond}
+    
+    	\For{$l = 0, 1, \cdots, N^{layer}$} {
+        
+            \For{$m \in \mathcal{M}_{l}$ {\bf and} $n \in \mathcal{N}(m)$}{
+                $\alpha_{m, n} = \gamma_{n} - \beta_{m, n}$ \quad\quad\textcolor{green}{// VN process}
+            }
+
+            \For{$m \in \mathcal{M}_{l}$ {\bf and} $n \in \mathcal{N}(m)$}{
+                \textcolor{green}{// CN process:} \\
+               $\displaystyle\prod_{\forall n' \in \mathcal{N}(m) \setminus n}\operatorname{sgn}(\alpha_{m, n'}) \cdot \min_{\forall n' \in \mathcal{N}(m) \setminus n}|\alpha_{m, n'}|$ \label{algo::min_approximate_proc}
+            }
+
+            \For{$m \in \mathcal{M}_{l}$ {\bf and} $n \in \mathcal{N}(m)$}{
+                $\gamma_{n} = \alpha_{m, n} + \beta_{m, n}$ \quad\quad\textcolor{green}{// APP update}
+            }
+    	}
+
+        $\forall n \in [0, N), \hat{x}_{n} = {{1-\operatorname{sgn}(\gamma_{n})} \over {2}}$ \quad\quad\textcolor{green}{// Hard decision}
+    }
+\end{algorithm}

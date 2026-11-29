@@ -8,32 +8,11 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 import pandas as pd
 from tabulate import tabulate
-
-@dataclass
-class MsgPassBufferBlock:
-    N_strd: int
-    depth_per_strd: int
-    P_r: int
-
-    msgPass_buffer_page_dtype = np.dtype([
-        ('stride_unit', np.uint32),
-        ('rel_row_chunk', np.uint32),
-        ('value', np.uint32)
-    ])
-
-    def __post_init__(self):
-        # 3D list structure: data[N_strd][depth_per_strd][P_r]
-        self.data = [
-            [
-                [
-                    np.zeros((), dtype=self.msgPass_buffer_page_dtype)
-                    for _ in range(self.P_r)
-                ]
-                for _ in range(self.depth_per_strd)
-            ]
-            for _ in range(self.N_strd)
-        ]
-
+import yaml
+from pprint import pprint
+from typing import Dict, Any
+from layer_shift_rom import layer_shift_rom
+from msg_pass_buffer import MsgPassBufferBlock
 
 class msgPass_buffer_ctrl:
 
@@ -96,7 +75,6 @@ class msgPass_buffer_ctrl:
         )
 
 class msgPass_env:
-
     def __init__(
         self,
         S_i_j: List[List[int]], # 2D list of shift values for each base-matrix entry
@@ -106,8 +84,7 @@ class msgPass_env:
         Z: int,
         W_s: int,
         P_c: int,
-        P_r: int,
-        depth_per_strd: int
+        P_r: int
     ):
 
         self.msgPass_sched = msgPass_sched
@@ -117,7 +94,6 @@ class msgPass_env:
         self.W_s = W_s
         self.P_c = P_c
         self.P_r = P_r
-        self.depth_per_strd = depth_per_strd
         self.S_i_j = S_i_j
 
         # Check the configuration
@@ -130,6 +106,12 @@ class msgPass_env:
         self.N_fg = P_r
         self.N_rc = math.ceil(Z / self.N_fg)
         self.N_strd = math.ceil(Z / (P_r * W_s))
+
+        # Number of column regions assigned to each processing subsystem (relative base-matrix column)
+        self.bm_col_region_num = math.ceil(
+            self.baseMatrix_col_num /
+            self.P_c
+        )
 
         # Control signals for message-passing operations
         self.l1bs_shamt_list = np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
@@ -162,27 +144,42 @@ class msgPass_env:
         else:
             self.baseMatrix_segment_alloc_packed = np.empty(shape=(self.N_strd, self.W_s, self.P_r), dtype=np.uint32)
 
-#        self.msgPass_ctrl_rom = [
-#            [
-#                (
-#                    self.baseMatrix_segment_alloc[t],
-#                    self.l1bs_shamt_list[t],
-#                    self.l2bs_shamt_list[t]
-#                )
-#                for t in range(self.W_s)
-#            ]
-#            for _ in range(self.P_c)
-#        ]
+        # Instantiate layer-shift ROM
+        self.layer_shift_rom = layer_shift_rom(
+            P_c=self.P_c,
+            W_s=self.W_s,
+
+            baseMatrix_col_num=self.baseMatrix_col_num,
+            bm_col_region_num=self.bm_col_region_num,
+            N_strd=self.N_strd,
+            layer_num=self.layer_num,
+
+            l1bs_shamt_width=math.ceil(
+                math.log2(self.P_r)
+            ),
+
+            l2bs_sel_width=math.ceil(
+                math.log2(self.W_s)
+            ),
+
+            write_back_addr_width=math.ceil(
+                math.log2(self.P_r)
+            )
+        )
 
         # Instantiate 2D array of MsgPassBufferBlock with Shape = (P_c, W_s)
+        self.build_msgPass_buffer_spec()
         self.msgPass_buffer_wrapper = [
             [
-                MsgPassBufferBlock(
-                    N_strd=self.N_strd,
-                    depth_per_strd=self.depth_per_strd,
-                    P_r=self.P_r
-                )
-                for _ in range(self.W_s)
+                [
+                    MsgPassBufferBlock(
+                        N_strd=self.N_strd,
+                        depth_per_strd=self.depth_per_strd,
+                        P_r=self.P_r
+                    )
+                    for _ in range(self.W_s)
+                ]
+                for _ in range(self.bm_col_region_num)
             ]
             for _ in range(self.P_c)
         ]
@@ -199,6 +196,41 @@ class msgPass_env:
             P_r=self.P_r,
             msgPass_buffer_wrapper=self.msgPass_buffer_wrapper
         )
+
+    # Temporary placeholder, ought to be merged with [msgPass_buffer/memory_spec_generator.ipynb]
+    def build_msgPass_buffer_spec(self):
+        self.depth_per_strd = 2
+
+    def pc_idx_gen(
+        self,
+        bm_col_idx: int
+    ) -> int:
+        """
+        Map a base-matrix column to its
+        hardware processing subsystem dependent upon parallelism of the base-matrix columns
+        """
+
+        return bm_col_idx % self.P_c
+
+    def bm_col_region_idx_gen(
+        self,
+        bm_col_idx: int
+    ) -> int:
+        """
+        Determine the column-region index
+        inside a given relative base-matrix column.
+
+        Example:
+
+            P_c = 2
+
+            col0 -> rel_bm_col[0] region0
+            col1 -> rel_bm_col[1] region0
+            col2 -> rel_bm_col[0] region1
+            col3 -> rel_bm_col[1] region1
+        """
+
+        return math.floor(bm_col_idx / self.P_c)
 
     def abs_row_chunk_idx_gen(self, t: int) -> int:
         """Calculates the absolute row-chunk index I^{arc}_{t, i, j}."""
@@ -241,11 +273,11 @@ class msgPass_env:
 
         for msg_idx, msg_val in enumerate(codebit_idx_list):
             abs_rc_idx = self.abs_row_chunk_idx_gen(t=msg_idx)
-            stride_unit_idx = self.strd_idx_gen(abs_rc_idx=abs_rc_idx)
+            strideUnit_idx = self.strd_idx_gen(abs_rc_idx=abs_rc_idx)
             rrc_idx = self.rel_row_chunk_idx_gen(abs_rc_idx=abs_rc_idx)
             w_addr = self.word_addr_gen(t=msg_idx)
 
-            self.baseMatrix_segment_alloc[msg_idx] = (stride_unit_idx, abs_rc_idx, rrc_idx, w_addr)
+            self.baseMatrix_segment_alloc[msg_idx] = (strideUnit_idx, abs_rc_idx, rrc_idx, w_addr)
 
     def find_next_layer_id(self, cur_layer_id, bm_col_idx):
         """
@@ -394,7 +426,7 @@ class msgPass_env:
         bm_col_idx: int
     ):
         # To get the preceding layer index considering that the base matrix may not be a fully non-"-1" matrix
-        base_matrix = self.S_i_j[:][bm_col_idx]
+        base_matrix = self.S_i_j[:, bm_col_idx]
         found_prev_layer = False
         prev_layer_id = layer_id
         while found_prev_layer==False:
@@ -508,26 +540,316 @@ class msgPass_env:
         )
         print("=" * 120)
 
+    def laySh_rom_preload(self):
+        """
+        Preload Layer-Shift ROM.
+        ROM Entry:
+            {
+                l1bs_shamt,
+                l2bs_sel,
+                write_back_addr
+            }
+
+        ROM Organization:
+            ROM[pc_idx]
+                -> Bank[rrc_idx]
+                    -> ColRegion
+                        -> Layer
+                            -> StrideUnit
+        """
+        for bm_col_idx in range(
+            self.baseMatrix_col_num
+        ):
+
+            pc_idx = self.pc_idx_gen(bm_col_idx)
+
+            bm_col_region_idx = ( self.bm_col_region_idx_gen(bm_col_idx) )
+
+            for layer_id in range(self.layer_num):
+                for strideUnit_idx in range(self.N_strd):
+                    for rrc_idx in range(self.W_s):
+                        # L1BS shift amount
+                        l1bs_shamt = int(
+                            self.l1bs_shamt_list_packed
+                            [layer_id]
+                            [bm_col_idx]
+                            [strideUnit_idx]
+                            [rrc_idx]
+                        )
+
+                        # L2BS selection, refer to equation of Ŝ^(2)
+                        l2bs_sel = int(
+                            self.l2bs_ctrl_list_packed
+                            [layer_id]
+                            [bm_col_idx]
+                            [strideUnit_idx]
+                            [rrc_idx]
+                        )
+
+                        # Write-back address of the permuted message, such that it is aligned with
+                        # the stride unit index of the subsequent decoding layer
+                        # Refer to equation of  Â^(2)
+                        write_back_addr = int(
+                            self.msgPass_raddr_list_packed
+                            [layer_id]
+                            [bm_col_idx]
+                            [strideUnit_idx]
+                            [rrc_idx]
+                        )
+
+                        self.layer_shift_rom.write(
+                            pc_idx=pc_idx,
+                            rel_row_chunk_idx= rrc_idx,
+                            bm_col_region_idx=bm_col_region_idx,
+                            layer_id=layer_id,
+                            strideUnit_idx=strideUnit_idx,
+                            l1bs_shamt=l1bs_shamt,
+                            l2bs_sel=l2bs_sel,
+                            write_back_addr=write_back_addr
+                        )
+
+    def laySh_rom_dump(
+        self,
+        bm_col_idx: int,
+        layer_id: int
+    ):
+        """
+        Dump Layer-Shift ROM contents
+        associated with a given
+
+            (base-matrix column,
+            decoding layer)
+        """
+
+        pc_idx = self.pc_idx_gen(bm_col_idx)
+
+        bm_col_region_idx = ( self.bm_col_region_idx_gen(bm_col_idx) )
+
+        rows = []
+        for strideUnit_idx in range(self.N_strd):
+            row = {}
+            for rrc_idx in range(self.W_s):
+                entry = (
+                    self.layer_shift_rom.read(
+                        pc_idx=pc_idx,
+                        rel_row_chunk_idx=rrc_idx,
+                        bm_col_region_idx=bm_col_region_idx,
+                        layer_id=layer_id,
+                        strideUnit_idx=strideUnit_idx
+                    )
+                )
+
+                row[
+                    f"RRC[{rrc_idx}]"
+                ] = (
+                    f"("
+                    f"{int(entry['l1bs_shamt'])},"
+                    f"{int(entry['l2bs_sel'])},"
+                    f"{int(entry['write_back_addr'])}"
+                    f")"
+                )
+
+            rows.append(
+                pd.Series(
+                    row,
+                    name=f"strd[{strideUnit_idx}]"
+                )
+            )
+
+        df = pd.DataFrame(rows)
+        print("=" * 120)
+        print(
+            f"Layer-Shift ROM "
+            f"(BM_COL={bm_col_idx}, "
+            f"Layer={layer_id}, "
+            f"PC={pc_idx}, "
+            f"Region={bm_col_region_idx})"
+        )
+
+        print(
+            "Entry="
+            "(l1bs_shamt, l2bs_sel, write_back_addr)"
+        )
+
+        print("=" * 120)
+        print(
+            tabulate(
+                df,
+                headers="keys",
+                showindex=True,
+                tablefmt="grid"
+            )
+        )
+        print("=" * 120)
+
+    def preload_testPattern_msgPass_buffer(self):
+        """
+        Preload all message-pass buffers with a deterministic test pattern.
+
+        Stored value:
+            msg_idx
+
+        Memory mapping:
+
+            msgPass_buffer_wrapper
+            [pc_idx]
+            [bm_col_region_idx]
+            [rrc_idx]
+            .data
+            [stride_unit]
+            [page=0]
+            [word_addr]
+
+        The same pattern is replicated across all base-matrix columns so that
+        subsequent routing and permutation operations can be verified easily.
+        """
+        for bm_col_idx in range(self.baseMatrix_col_num):
+            pc_idx = self.pc_idx_gen(bm_col_idx=bm_col_idx)
+            bm_col_region_idx = self.bm_col_region_idx_gen(bm_col_idx=bm_col_idx)
+            for msg_idx in range(self.Z):
+                seg = self.baseMatrix_segment_alloc[msg_idx]
+                strideUnit_idx = int(seg["stride_unit"])
+                rrc_idx = int(seg["rel_row_chunk"])
+                word_addr = int(seg["word_addr"])
+
+                # page = 0
+                self.msgPass_buffer_wrapper[pc_idx][bm_col_region_idx][rrc_idx].data[strideUnit_idx][0][word_addr] = msg_idx
+
+    def dump_msgPass_buffer(self):
+        """
+        Dump all contents of the message-pass buffers.
+        """
+
+        for pc_idx in range(self.P_c):
+            for bm_col_region_idx in range(self.bm_col_region_num):
+                for rrc_idx in range(self.W_s):
+
+                    buffer_blk = (
+                        self.msgPass_buffer_wrapper
+                        [pc_idx]
+                        [bm_col_region_idx]
+                        [rrc_idx]
+                    )
+
+                    rows = []
+
+                    for strideUnit_idx in range(self.N_strd):
+
+                        word = [
+                            int(
+                                buffer_blk.data
+                                [strideUnit_idx]
+                                [0]
+                                [word_addr]
+                            )
+                            for word_addr in range(self.P_r)
+                        ]
+
+                        rows.append({
+                            "Stride Unit": strideUnit_idx,
+                            f"word[{self.P_r-1}:0]": list(reversed(word))
+                        })
+
+                    print("=" * 120)
+                    print(
+                        f"Dump MsgPass Buffer "
+                        f"(PC={pc_idx}, "
+                        f"Region={bm_col_region_idx}, "
+                        f"RRC={rrc_idx})"
+                    )
+                    print("=" * 120)
+
+                    print(
+                        tabulate(
+                            pd.DataFrame(rows),
+                            headers="keys",
+                            showindex=True,
+                            tablefmt="heavy_grid"
+                        )
+                    )
+
+    def self_check_preloaded_msgPass_buffer(self):
+        """
+        Verify that every preloaded message-pass buffer entry matches
+        self.baseMatrix_segment_alloc.
+        """
+
+        error_cnt = 0
+
+        for bm_col_idx in range(self.baseMatrix_col_num):
+
+            pc_idx = self.pc_idx_gen(bm_col_idx)
+            bm_col_region_idx = (
+                self.bm_col_region_idx_gen(bm_col_idx)
+            )
+
+            for msg_idx in range(self.Z):
+
+                seg = self.baseMatrix_segment_alloc[msg_idx]
+
+                strideUnit_idx = int(seg["stride_unit"])
+                rrc_idx = int(seg["rel_row_chunk"])
+                word_addr = int(seg["word_addr"])
+
+                actual = int(
+                    self.msgPass_buffer_wrapper
+                    [pc_idx]
+                    [bm_col_region_idx]
+                    [rrc_idx]
+                    .data
+                    [strideUnit_idx]
+                    [0]
+                    [word_addr]
+                )
+
+                if actual != msg_idx:
+
+                    error_cnt += 1
+
+                    print(
+                        f"[ERROR] "
+                        f"PC={pc_idx} "
+                        f"REG={bm_col_region_idx} "
+                        f"STRD={strideUnit_idx} "
+                        f"RRC={rrc_idx} "
+                        f"WA={word_addr} "
+                        f"EXP={msg_idx} "
+                        f"ACT={actual}"
+                    )
+
+        if error_cnt == 0:
+            print(
+                "[PASS] Message-pass buffer self-check passed."
+            )
+        else:
+            print(
+                f"[FAIL] Message-pass buffer self-check failed "
+                f"({error_cnt} mismatches)."
+            )
+
+        return error_cnt
+
+
     #---------------------------------------------------------------------------------------------------
     # For verification only
     #---------------------------------------------------------------------------------------------------
     def pack_bm_segment_alloc(self):
-            """
-            Fold message indices into words according to
-            (stride_unit, abs_row_chunk, rel_row_chunk).
+        """
+        Fold message indices into words according to
+        (stride_unit, abs_row_chunk, rel_row_chunk).
+    
+        Result (no return):
+            self.baseMatrix_segment_alloc is packed to:
+            self.baseMatrix_segment_alloc_packed[(su, rrc, wa)] = [msg_idx0, msg_idx1, ...]
+        """
+        for msg_idx in range(self.Z):
+            seg = self.baseMatrix_segment_alloc[msg_idx]
+            su  = int(seg['stride_unit'])
+            #arc = int(seg['abs_row_chunk'])
+            rrc = int(seg['rel_row_chunk'])
+            wa = int(seg['word_addr'])
         
-            Result (no return):
-                self.baseMatrix_segment_alloc is packed to:
-                self.baseMatrix_segment_alloc_packed[(su, rrc, wa)] = [msg_idx0, msg_idx1, ...]
-            """
-            for msg_idx in range(self.Z):
-                seg = self.baseMatrix_segment_alloc[msg_idx]
-                su  = int(seg['stride_unit'])
-                #arc = int(seg['abs_row_chunk'])
-                rrc = int(seg['rel_row_chunk'])
-                wa = int(seg['word_addr'])
-            
-                self.baseMatrix_segment_alloc_packed[su][rrc][wa]=msg_idx
+            self.baseMatrix_segment_alloc_packed[su][rrc][wa]=msg_idx
 
     def bm_segment_alloc_dump(self):
         rows = []
