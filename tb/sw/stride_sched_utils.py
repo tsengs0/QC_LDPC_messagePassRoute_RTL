@@ -97,6 +97,9 @@ class msgPass_env:
         self.S_i_j = S_i_j
 
         # Check the configuration
+        if self.P_c > self.baseMatrix_col_num:
+                raise ValueError(f"Invalid P_c value {self.P_c}, which should be less than or equal to {self.baseMatrix_col_num}")
+
         self.layer_num = len(S_i_j)  # Number of layers (rows in the base matrix)
         if self.layer_num != self.baseMatrix_row_num:
             raise ValueError(f"The number of layers ({self.layer_num}) must be equal to the number of base-matrix rows ({self.baseMatrix_row_num})")
@@ -117,7 +120,8 @@ class msgPass_env:
         self.l1bs_shamt_list = np.empty(shape=(self.layer_num, self.baseMatrix_col_num, self.Z), dtype=np.uint32)
         self.l1bs_shamt_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
         self.l2bs_ctrl_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
-        self.msgPass_raddr_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
+        self.msgPass_waddr_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
+        self.msgPass_srcStridUnit_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
         self.strideUnit_idx_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
         self.rrc_idx_list_packed = np.empty(shape=(self.baseMatrix_row_num, self.baseMatrix_col_num, self.N_strd, self.W_s), dtype=np.uint32)
         bs_segment_alloc_type = np.dtype([
@@ -428,7 +432,9 @@ class msgPass_env:
         # To get the preceding layer index considering that the base matrix may not be a fully non-"-1" matrix
         base_matrix = self.S_i_j[:, bm_col_idx]
         found_prev_layer = False
+        found_next_layer = False
         prev_layer_id = layer_id
+        next_layer_id = layer_id
         while found_prev_layer==False:
             if layer_id==0:
                 prev_layer_id = self.layer_num-1
@@ -436,9 +442,32 @@ class msgPass_env:
                 prev_layer_id = layer_id-1
 
             if base_matrix[prev_layer_id] != -1:
+                found_prev_layer=True
                 break
             else:
                 pass
+
+        if found_prev_layer==False:
+            raise ValueError(f"I could not find the layer number (iteration stop at prev_layer_id={prev_layer_id}) precedent to the current layer {layer_id}")
+        #else:
+        #    print(f"BM[{bm_col_idx}] -> Layer-{prev_layer_id} is precedent to layer-{layer_id}")
+
+        while found_next_layer==False:
+            if layer_id==(self.layer_num-1):
+                next_layer_id = 0
+            else:
+                next_layer_id = layer_id+1
+
+            if base_matrix[next_layer_id] != -1:
+                found_next_layer=True
+                break
+            else:
+                pass
+
+        if found_next_layer==False:
+           raise ValueError(f"I could not find the layer number (iteration stop at next_layer_id={next_layer_id}) subsequent to the current layer {layer_id}")
+        #else:
+        #    print(f"BM[{bm_col_idx}] -> Layer-{next_layer_id} is subsequent to layer-{layer_id}")
 
         is_matched = False
         for codebit_idx in range(self.N_rc):
@@ -449,9 +478,12 @@ class msgPass_env:
             # the memory-mapping location of (cur_strideUnit_idx, cur_rrc_idx) for the current layer to read
             prev_strideUnit_idx = self.strideUnit_idx_list[prev_layer_id][bm_col_idx][codebit_idx]
             prev_rrc_idx =  self.rrc_idx_list[prev_layer_id][bm_col_idx][codebit_idx]
-
+            next_strideUnit_idx = self.strideUnit_idx_list[next_layer_id][bm_col_idx][codebit_idx]
+            next_rrc_idx =  self.rrc_idx_list[next_layer_id][bm_col_idx][codebit_idx]
+            
             self.l2bs_ctrl_list_packed[layer_id][bm_col_idx][cur_strideUnit_idx][cur_rrc_idx] = prev_rrc_idx
-            self.msgPass_raddr_list_packed[layer_id][bm_col_idx][cur_strideUnit_idx][cur_rrc_idx] = prev_strideUnit_idx
+            self.msgPass_srcStridUnit_list_packed[layer_id][bm_col_idx][cur_strideUnit_idx][cur_rrc_idx] = prev_strideUnit_idx
+            self.msgPass_waddr_list_packed[layer_id][bm_col_idx][cur_strideUnit_idx][cur_rrc_idx] = next_strideUnit_idx#prev_strideUnit_idx
 
     def l2bs_ctrl_dump(
         self,
@@ -484,7 +516,7 @@ class msgPass_env:
             for rrc_idx in range(self.W_s):
 
                 src_strideUnit_idx = (
-                    self.msgPass_raddr_list_packed
+                    self.msgPass_srcStridUnit_list_packed
                     [layer_id]
                     [bm_col_idx]
                     [strideUnit_idx]
@@ -590,7 +622,7 @@ class msgPass_env:
                         # the stride unit index of the subsequent decoding layer
                         # Refer to equation of  Â^(2)
                         write_back_addr = int(
-                            self.msgPass_raddr_list_packed
+                            self.msgPass_waddr_list_packed
                             [layer_id]
                             [bm_col_idx]
                             [strideUnit_idx]
@@ -682,7 +714,7 @@ class msgPass_env:
         )
         print("=" * 120)
 
-    def preload_testPattern_msgPass_buffer(self):
+    def preload_testPattern_msgPass_buffer(self, read_page: int):
         """
         Preload all message-pass buffers with a deterministic test pattern.
 
@@ -713,7 +745,7 @@ class msgPass_env:
                 word_addr = int(seg["word_addr"])
 
                 # page = 0
-                self.msgPass_buffer_wrapper[pc_idx][bm_col_region_idx][rrc_idx].data[strideUnit_idx][0][word_addr] = msg_idx
+                self.msgPass_buffer_wrapper[pc_idx][bm_col_region_idx][rrc_idx].data[strideUnit_idx][read_page][word_addr] = msg_idx
 
     def dump_msgPass_buffer(self):
         """
@@ -734,21 +766,21 @@ class msgPass_env:
                     rows = []
 
                     for strideUnit_idx in range(self.N_strd):
+                        for read_page  in range(self.depth_per_strd):
+                            word = [
+                                int(
+                                    buffer_blk.data
+                                    [strideUnit_idx]
+                                    [read_page]
+                                    [word_addr]
+                                )
+                                for word_addr in range(self.P_r)
+                            ]
 
-                        word = [
-                            int(
-                                buffer_blk.data
-                                [strideUnit_idx]
-                                [0]
-                                [word_addr]
-                            )
-                            for word_addr in range(self.P_r)
-                        ]
-
-                        rows.append({
-                            "Stride Unit": strideUnit_idx,
-                            f"word[{self.P_r-1}:0]": list(reversed(word))
-                        })
+                            rows.append({
+                                "Stride Unit": strideUnit_idx,
+                                f"word[{self.P_r-1}:0]": list(reversed(word))
+                            })
 
                     print("=" * 120)
                     print(
@@ -767,6 +799,48 @@ class msgPass_env:
                             tablefmt="heavy_grid"
                         )
                     )
+
+    def dump_msgPass_buffer_blk(self, pc_idx: int, bm_col_region_idx: int, rrc_idx: int, read_page: int):
+        """
+        Dump all contents of a message-pass buffers block, correspoded to a relative row chunk
+        """
+        buffer_blk = (
+            self.msgPass_buffer_wrapper
+            [pc_idx]
+            [bm_col_region_idx]
+            [rrc_idx]
+        )
+        rows = []
+        for strideUnit_idx in range(self.N_strd):
+            word = [
+                int(
+                    buffer_blk.data
+                    [strideUnit_idx]
+                    [read_page]
+                    [word_addr]
+                )
+                for word_addr in range(self.P_r)
+            ]
+            rows.append({
+                "Stride Unit": strideUnit_idx,
+                f"word[{self.P_r-1}:0]": list(reversed(word))
+            })
+        print("=" * 120)
+        print(
+            f"Dump MsgPass Buffer "
+            f"(PC={pc_idx}, "
+            f"Region={bm_col_region_idx}, "
+            f"RRC={rrc_idx})"
+        )
+        print("=" * 120)
+        print(
+            tabulate(
+                pd.DataFrame(rows),
+                headers="keys",
+                showindex=True,
+                tablefmt="heavy_grid"
+            )
+        )
 
     def self_check_preloaded_msgPass_buffer(self):
         """

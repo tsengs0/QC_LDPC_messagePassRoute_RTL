@@ -1,0 +1,31 @@
+memory_type: layer_shift_rom
+num_pc_groups: 2
+banks_per_group: 5
+column_region_num: 5
+layer_num: 3
+stride_unit_num: 3
+depth_per_bank: 45
+address_width: 6
+data_width: 15
+fields:
+- name: l1bs_shamt
+  width: 6
+  msb: 14
+  lsb: 9
+- name: l2bs_sel
+  width: 3
+  msb: 8
+  lsb: 6
+- name: write_back_addr
+  width: 6
+  msb: 5
+  lsb: 0
+pc_group_select: pc_idx
+bank_select: I_rrc
+address_mapping: bm_col_region_idx * layer_num * N_strd + layer_id * N_strd + strideUnit_idx
+layout:
+  group_dimension: pc_idx
+  bank_dimension: relative_row_chunk
+  region_dimension: base_matrix_column_region
+  sub_region_dimension: layer
+  entry_dimension: stride_unit

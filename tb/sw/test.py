@@ -47,7 +47,7 @@ else:
     Z = 16
     W_s = 4
     P_r = 2
-    P_c = 1
+    P_c = 2
 
     S_i_j = np.array([
         [0, 0],
@@ -76,7 +76,8 @@ msgPassEnv.l1bs_shamt_gen()
 msgPassEnv.pack_l1bs_shamt()
 for bm_col_idx in range(msgPassEnv.baseMatrix_col_num):
     for layer_id in range(msgPassEnv.layer_num):
-        msgPassEnv.l1bs_shamt_dump(layer_id=layer_id, bm_col_idx=bm_col_idx, fold_en=True)
+        #msgPassEnv.l1bs_shamt_dump(layer_id=layer_id, bm_col_idx=bm_col_idx, fold_en=True)
+        pass
 
 
 # Test L2BS ctrl
@@ -86,8 +87,8 @@ for bm_col_idx in range(msgPassEnv.baseMatrix_col_num):
 
 for bm_col_idx in range(msgPassEnv.baseMatrix_col_num):
     for layer_id in range(msgPassEnv.layer_num):
-        msgPassEnv.l2bs_ctrl_dump(layer_id=layer_id, bm_col_idx=bm_col_idx)
-        print("")
+        #msgPassEnv.l2bs_ctrl_dump(layer_id=layer_id, bm_col_idx=bm_col_idx)
+        #print("")
         pass
 
 # --------------------------------------------------------------------------
@@ -127,7 +128,7 @@ for pc_idx in range(msgPassEnv.P_c):
                         "Region": bm_col_region_idx,
                         "Layer": layer_id,
                         "Strd": strideUnit_idx,
-                        "Addr": msgPassEnv.layer_shift_rom.rom_addr_gen(
+                        "ROM Addr": msgPassEnv.layer_shift_rom.rom_addr_gen(
                             bm_col_region_idx=bm_col_region_idx,
                             layer_id=layer_id,
                             strideUnit_idx=strideUnit_idx
@@ -183,7 +184,7 @@ for bm_col_idx in range(msgPassEnv.baseMatrix_col_num):
                 )
 
                 exp_write_back_addr = int(
-                    msgPassEnv.msgPass_raddr_list_packed
+                    msgPassEnv.msgPass_waddr_list_packed
                     [layer_id][bm_col_idx]
                     [strideUnit_idx][rrc_idx]
                 )
@@ -247,7 +248,7 @@ msgPassEnv.layer_shift_rom.export_hw_spec()
 # Step 1.1: Preload the test pattern to the message-pass buffer wrapper
 # Step 1.2: Self check the preloaded data
 # Step 1.3: Print/demonstrate the buffer contents
-msgPassEnv.preload_testPattern_msgPass_buffer()
+msgPassEnv.preload_testPattern_msgPass_buffer(read_page=0)
 msgPassEnv.self_check_preloaded_msgPass_buffer()
 msgPassEnv.dump_msgPass_buffer()
 msgPass_buffer_wrapper_baseline = copy.deepcopy(msgPassEnv.msgPass_buffer_wrapper)
@@ -291,7 +292,9 @@ msgPass_buffer_wrapper_baseline = copy.deepcopy(msgPassEnv.msgPass_buffer_wrappe
 #   Pages are swapped after every decoding layer.
 # --------------------------------------------------------------------------
 
-iteration_num = 2
+iteration_num = 10
+read_page_list = np.zeros(shape=(msgPassEnv.baseMatrix_col_num), dtype=np.uint32)
+write_page_list = np.ones(shape=(msgPassEnv.baseMatrix_col_num), dtype=np.uint32)
 
 print("\n" + "=" * 120)
 print("Message-Passing Emulation")
@@ -306,8 +309,6 @@ for iter_idx in range(iteration_num):
         pc_idx = msgPassEnv.pc_idx_gen(bm_col_idx)
         bm_col_region_idx = msgPassEnv.bm_col_region_idx_gen(bm_col_idx)
 
-        read_page = 0
-        write_page = 1
         print(
             f"\nIter-{iter_idx} "
             f"BM_COL={bm_col_idx} "
@@ -333,7 +334,7 @@ for iter_idx in range(iteration_num):
                     l2bs_sel = int(rom_entry["l2bs_sel"])
                     write_back_addr = int(rom_entry["write_back_addr"])
 
-                    # Step 2.2: Select source row chunk
+                    # Step 2.2: Select source row chunk (L2BS selector)
                     #
                     # Iteration 0 / Layer 0:
                     #     bypass L2BS
@@ -343,7 +344,7 @@ for iter_idx in range(iteration_num):
                     else:
                         src_rrc_idx = l2bs_sel
 
-                    # Step 2.3: Read source row chunk
+                    # Step 2.3: Read source row chunk, i.e. L2BS emulation
                     src_word = [
                         int(
                             msgPassEnv
@@ -353,7 +354,7 @@ for iter_idx in range(iteration_num):
                             [src_rrc_idx]
                             .data
                             [strideUnit_idx]
-                            [read_page]
+                            [ read_page_list[bm_col_idx] ]
                             [wa]
                         )
                         for wa in range(msgPassEnv.P_r)
@@ -361,6 +362,10 @@ for iter_idx in range(iteration_num):
 
                     # Self sheck
                     if layer_id==0:
+                        # FIXME: Used for debugging during the development phase only. It can be deprecated once getting released
+                        #if bm_col_idx==0 and iter_idx==0:
+                        #     print(f"read_page: {read_page_list[bm_col_idx]}, write_page: {write_page_list[bm_col_idx]}")
+
                         for wa in range(msgPassEnv.P_r):
                             expected_word_val = msgPass_buffer_wrapper_baseline[pc_idx][bm_col_region_idx][rrc_idx].data[strideUnit_idx][0][wa]
                             if expected_word_val != src_word[wa]:
@@ -378,9 +383,13 @@ for iter_idx in range(iteration_num):
                         msg_word[:-l1bs_shamt]
                     ) if l1bs_shamt > 0 else msg_word.copy()
 
-                    # Step 2.6: Write back
+                    # Step 2.6: Write back                   
                     for wa in range(msgPassEnv.P_r):
-                        msgPassEnv.msgPass_buffer_wrapper[pc_idx][bm_col_region_idx][rrc_idx].data[write_back_addr][write_page][wa] = perm_word[wa]
+                        msgPassEnv.msgPass_buffer_wrapper[pc_idx][bm_col_region_idx][rrc_idx].data[write_back_addr][ write_page_list[bm_col_idx] ][wa] = perm_word[wa]
+
+                    #if bm_col_idx==0 and layer_id==2 and iter_idx==0:
+                    #    print(f"Write back -> BM[{bm_col_idx}], layer-{layer_id}, Iter-{iter_idx}, STRD[{strideUnit_idx}], RRC[{rrc_idx}], write_back_addr: {write_back_addr}, Write-back data: {perm_word}")
+                    #    msgPassEnv.dump_msgPass_buffer_blk(pc_idx=pc_idx, bm_col_region_idx=bm_col_region_idx, rrc_idx=rrc_idx, read_page=write_page_list[bm_col_idx])
 
                     rows.append({
                         "Stride unit": strideUnit_idx,
@@ -409,7 +418,7 @@ for iter_idx in range(iteration_num):
                 f"(bm_{bm_col_idx}, "
                 f"Iter={iter_idx}, "
                 f"Layer={layer_id}, "
-                f"Page={write_page})"
+                f"Page={write_page_list[bm_col_idx]})"
             )
 
             for rrc_idx in range(msgPassEnv.W_s):
@@ -428,7 +437,7 @@ for iter_idx in range(iteration_num):
                         int(
                             cur_buf.data
                             [strideUnit_idx]
-                            [write_page]
+                            [write_page_list[bm_col_idx]]
                             [wa]
                         )
                         for wa in range(msgPassEnv.P_r)
@@ -436,7 +445,7 @@ for iter_idx in range(iteration_num):
 
                     dump_rows.append({
                         "STRD": strideUnit_idx,
-                        f"page{write_page}[{msgPassEnv.P_r-1}:0]":
+                        f"page{write_page_list[bm_col_idx]}[{msgPassEnv.P_r-1}:0]":
                             list(reversed(word))
                     })
 
@@ -454,7 +463,11 @@ for iter_idx in range(iteration_num):
                 )
 
             # Step 2.8: Ping-pong page swap
-            read_page, write_page = (
-                write_page,
-                read_page
+            #print(
+            #    f"BM[{bm_col_idx}] -> Ping-pong page swap between write and read for the subsequent layer's message-passing operation, "
+            #    f"(read: page-{read_page_list[bm_col_idx]}, write: page-{write_page_list[bm_col_idx]}) -> "
+            #    f"(read: page-{write_page_list[bm_col_idx]}, write: page-{read_page_list[bm_col_idx]})")
+            read_page_list[bm_col_idx], write_page_list[bm_col_idx] = (
+                write_page_list[bm_col_idx],
+                read_page_list[bm_col_idx]
             )
